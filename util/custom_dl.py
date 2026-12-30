@@ -3,7 +3,7 @@ import asyncio
 import logging
 from info import *
 from collections import deque
-from typing import Dict, Union
+from typing import Union
 from ftmbotzx_botz import work_loads
 from pyrogram import Client, utils, raw
 from .file_properties import get_file_ids_cached, forget_file
@@ -30,37 +30,16 @@ class ByteStreamer:
         This is a modified version of the <https://github.com/eyaadh/megadlbot_oss/blob/master/mega/telegram/utils/custom_download.py>
         Thanks to Eyaadh <https://github.com/eyaadh>
         """
-        self.clean_timer = 30 * 60
-        self.client: Client = client
-        self.cached_file_ids: Dict[int, FileId] = {}
+        self.client = client
         self._session_lock = asyncio.Lock()                                  # one media session per DC, never two at once
         self._request_slots = asyncio.Semaphore(max(1, STREAM_MAX_REQUESTS))  # keeps Telegram from flood-limiting the bot
-        asyncio.create_task(self.clean_cache())
 
     async def get_file_properties(self, id: int) -> FileId:
-        """
-        Returns the properties of a media of a specific message in a FIleId class.
-        if the properties are cached, then it'll return the cached results.
-        or it'll generate the properties from the Message ID and cache them.
-        """
-        if id not in self.cached_file_ids:
-            await self.generate_file_properties(id)
-            logging.debug(f"Cached file properties for message with ID {id}")
-        return self.cached_file_ids[id]
-    
-    async def generate_file_properties(self, id: int) -> FileId:
-        """
-        Generates the properties of a media file on a specific message.
-        returns ths properties in a FIleId class.
-        """
+        # Share the bounded TTL cache with watch, probe and download handlers.
         file_id = await get_file_ids_cached(self.client, LOG_CHANNEL, id)
-        logging.debug(f"Generated file ID and Unique ID for message with ID {id}")
         if not file_id:
-            logging.debug(f"Message with ID {id} not found")
             raise FIleNotFound
-        self.cached_file_ids[id] = file_id
-        logging.debug(f"Cached media message with ID {id}")
-        return self.cached_file_ids[id]
+        return file_id
 
     async def generate_media_session(self, client: Client, file_id: FileId) -> Session:
         """
@@ -169,7 +148,6 @@ class ByteStreamer:
         """The saved file reference expired: read the message again and build a fresh location."""
         if msg_id is None:
             return False
-        self.cached_file_ids.pop(msg_id, None)
         forget_file(msg_id)
         fresh = await self.get_file_properties(msg_id)
         state["location"] = await self.get_location(fresh)
@@ -252,12 +230,5 @@ class ByteStreamer:
             for _, _, task in pending:
                 task.cancel()
             work_loads[index] -= 1
-
-    async def clean_cache(self) -> None:
-        """
-        function to clean the cache to reduce memory usage
-        """
-        while True:
-            await asyncio.sleep(self.clean_timer)
-            self.cached_file_ids.clear()
-            logging.debug("Cleaned the cache")
+            if pending:
+                await asyncio.gather(*(t for _, _, t in pending), return_exceptions=True)

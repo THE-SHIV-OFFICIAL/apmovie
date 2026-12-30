@@ -13,9 +13,17 @@ def plan_chunks(start, end, first=FIRST_CHUNK, biggest=MAX_CHUNK):
     offset = start - (start % first)
     limit = first
     while offset <= end:
+        # Trim probes and the final partial piece to aligned Telegram blocks.
+        while limit > 4096:
+            midpoint = offset + limit // 2
+            if start >= midpoint:
+                offset = midpoint
+            elif end >= midpoint:
+                break
+            limit //= 2
         yield offset, limit
         offset += limit
-        limit = first
+        limit = 4096
         while limit < biggest and offset % (limit * 2) == 0:
             limit *= 2
 
@@ -30,7 +38,9 @@ def parse_range(header, file_size):
         unit, _, spec = header.partition('=')
         if unit.strip().lower() != 'bytes':
             return None
-        first, _, last = spec.split(',')[0].strip().partition('-')
+        first, dash, last = spec.strip().partition('-')
+        if not dash or any(v and not (v.isascii() and v.isdigit()) for v in (first, last)):
+            return None
         if first == '':                         # last N bytes
             n = int(last)
             if n <= 0:

@@ -16,3 +16,14 @@ Start command: `python3 api_server.py` (already set in `railway.json`, `Procfile
 - `API_FREE_MODE=True` (Public/free data mode; `False` karoge to API key required hogi)
 - `API_ALLOW_QUERY_KEY=True` (`?api_key=...` allow karne ke liye)
 - `MULTI_TOKEN1`, `MULTI_TOKEN2`, ... *(Optional)*: Extra helper bot tokens for faster parallel streaming & lower TTFB.
+
+## Lightweight standalone deployment
+
+Install `requirements.txt` and start `python3 api_server.py`. The standalone service uses the bundled FFmpeg fallback if no system binary exists. The previous full dependency list is retained in `requirements-legacy.txt` for separate bot and legacy migration tools, which are outside the web service.
+
+- Railway defaults to no self-pings. Set `API_KEEPALIVE=true` only if needed. The Telegram client stays connected.
+- Defaults are `STREAM_PREFETCH=2` per viewer and `STREAM_MAX_REQUESTS=12` per Telegram client. Existing environment overrides win. For high latency links, check buffering before increasing prefetch.
+- `API_SEARCH_CACHE_TTL` controls page and count freshness in seconds (default 120, zero disables storage). Changes from the separate bot become visible after expiry. Local catalog writes invalidate cached results immediately.
+- Full downloads still send the entire file through the service. Compare CPU, memory and outbound bytes at similar traffic levels before estimating savings.
+
+Run offline tests with `python -m unittest discover -s tests -v`.

@@ -34,7 +34,7 @@ async def get_meta(title, year=None, filename=None, force=False):
     from info import TMDB_API_KEY
     if not title or not TMDB_API_KEY:
         return None
-    from utils import get_tmdb_poster
+    from util.poster import get_tmdb_poster
     key = _key(title, year)
     if force:   # admin re-match: forget any cached result (including a remembered miss) for this title
         _ram.pop(key, None)

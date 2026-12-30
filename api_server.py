@@ -8,15 +8,17 @@ import logging.config
 from aiohttp import web
 
 # Load logging configuration
-if os.path.exists("logging.conf"):
+if os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PROJECT_ID"):
+    logging.basicConfig(level=logging.INFO)
+elif os.path.exists("logging.conf"):
     logging.config.fileConfig("logging.conf")
 logging.getLogger().setLevel(logging.INFO)
 logging.getLogger("pyrogram").setLevel(logging.ERROR)
 
 from info import PORT, URL, ON_HEROKU
-from utils import temp
+from util.runtime import temp
 from database.api_db import api_db
-from ftmbotzx_botz import FtmbotzxBot
+from ftmbotzx_botz import FtmbotzxBot, multi_clients
 from ftmbotzx_botz.clients import initialize_clients
 from plugins import web_server
 from util.keepalive import ping_server
@@ -41,7 +43,11 @@ def _track_task(coro, name):
 async def _buffer_flush_worker():
     """Flush API hit/usage RAM buffers to MongoDB every 5 seconds."""
     while not _stop_event.is_set():
-        await asyncio.sleep(5)
+        try:
+            await asyncio.wait_for(_stop_event.wait(), timeout=5)
+            return
+        except asyncio.TimeoutError:
+            pass
         try:
             await api_db.flush_buffers()
         except Exception as e:
@@ -103,7 +109,7 @@ async def main():
             pass
 
     # 1. Start HTTP server immediately so Railway /health passes during boot
-    app = web.AppRunner(await web_server())
+    app = web.AppRunner(await web_server(), access_log=None, shutdown_timeout=10)
     await app.setup()
     site = web.TCPSite(app, "0.0.0.0", PORT)
     await site.start()
@@ -134,31 +140,31 @@ async def main():
         _track_task(_watchdog(), "api_watchdog"),
     ]
     is_railway = bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PUBLIC_DOMAIN"))
-    if (ON_HEROKU or is_railway) and URL:
+    if URL and (os.getenv("API_KEEPALIVE", "false" if is_railway else str(ON_HEROKU)).lower() in ("true", "1", "yes")):
         tasks.append(_track_task(ping_server(), "keepalive"))
 
     logger.info("Standalone API server is READY. Running independently of the main Bot.")
     await _stop_event.wait()
 
     logger.info("Shutting down API server gracefully...")
-    for t in tasks:
-        t.cancel()
+    _stop_event.set()
+    await app.cleanup()
+    # Let a running bulk write finish before taking the last usage snapshot.
+    for task in tasks[1:]:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
     try:
         await asyncio.wait_for(api_db.flush_buffers(), timeout=10)
-    except Exception:
-        pass
-    try:
-        await FtmbotzxBot.stop()
-    except Exception:
-        pass
-    try:
-        await app.cleanup()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Final usage flush failed: %s", exc)
+    await asyncio.gather(*(client.stop() for client in multi_clients.values()), return_exceptions=True)
+    from util.api_logger import close_session
+    await close_session()
+    api_db._client.close()
 
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        FtmbotzxBot.run(main())
     except KeyboardInterrupt:
         pass

@@ -82,3 +82,8 @@ def log_api_media_event(action: str, title: str, item_id: str, ip: str = "-",
         loop.create_task(_send(text))
     except RuntimeError:
         pass
+
+
+async def close_session():
+    if _session and not _session.closed:
+        await _session.close()

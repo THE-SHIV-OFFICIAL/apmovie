@@ -1,31 +1,11 @@
-# Use the Bookworm-based slim image
-FROM python:3.10-slim-bookworm
-
-# Install system dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    git \
-    gcc \
-    g++ \
-    tesseract-ocr \
-    ffmpeg \
-    fonts-dejavu-core \
-    && rm -rf /var/lib/apt/lists/*
-
-# Set working directory
-WORKDIR /app
-
-# Copy requirements first (better caching)
+FROM python:3.10-slim-bookworm AS wheels
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev
 COPY requirements.txt .
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
-# Install Python dependencies
-RUN pip3 install --no-cache-dir --upgrade pip && \
-    pip3 install --no-cache-dir --upgrade -r requirements.txt
-
-# Copy all project files
+FROM python:3.10-slim-bookworm
+WORKDIR /app
+COPY --from=wheels /install /usr/local
 COPY . .
-
-# Expose port (if needed for webhooks, else optional)
 EXPOSE 8080
-
-# Run the standalone API server directly with Python 3
 CMD ["python3", "api_server.py"]

@@ -266,7 +266,7 @@ async def api_index(request):
 
 @api_routes.get('/api/v1/plans')
 async def api_plans(request):
-    from utils import temp
+    from util.runtime import temp
     bot = getattr(temp, 'U_NAME', None)
     return _json({'success': True, 'currency': 'INR',
                   'buy_url': f'https://t.me/{bot}?start=buyapi' if bot else None,
@@ -317,7 +317,7 @@ def _status_limited(ip, per_minute=20):
 @api_routes.get('/api/v1/key-status')
 async def api_key_status(request):
     """Plan, validity and usage of ANY key (active / expired / revoked). Does not use up a request."""
-    from utils import temp
+    from util.runtime import temp
     if _status_limited(_client_ip(request)):
         return _error(429, 'slow_down', 'Too many checks. Please wait a minute and try again.', {'Retry-After': '60'})
     raw = _extract_key(request)

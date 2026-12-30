@@ -4,7 +4,7 @@ from datetime import datetime
 
 class Database:
     def __init__(self, uri, db_name):
-        self.client = AsyncIOMotorClient(uri, maxPoolSize=30, minPoolSize=2, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000, socketTimeoutMS=10000, retryWrites=True)
+        self.client = AsyncIOMotorClient(uri, maxPoolSize=30, minPoolSize=0, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000, socketTimeoutMS=10000, retryWrites=True)
         self.db = self.client[db_name]
         self.col = self.db.user
         self.config_col = self.db.configuration

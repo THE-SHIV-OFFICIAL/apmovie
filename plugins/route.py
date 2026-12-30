@@ -27,7 +27,7 @@ async def health_route_handler(request):
     """Healthcheck endpoint for Railway/Uptime monitors.
     Returns 503 if the bot disconnected or the watchdog heartbeat stalled (>90s).
     """
-    from utils import temp
+    from util.runtime import temp
     connected = bool(getattr(FtmbotzxBot, "is_connected", False))
     last_hb = float(getattr(temp, "LAST_HEARTBEAT", time.time()))
     hb_age = max(0.0, time.time() - last_hb)
@@ -101,8 +101,6 @@ def _split_path(request: web.Request):
 async def _forget_stream(msg_id):
     """The stored copy of a file is gone: forget it everywhere so the API makes a fresh link next time."""
     forget_file(msg_id)
-    for streamer in class_cache.values():
-        streamer.cached_file_ids.pop(msg_id, None)
     try:
         from database.api_db import api_db
         await api_db.clear_stream(msg_id)
@@ -218,7 +216,7 @@ async def aac_handler(request: web.Request):
     try:
         audio = max(0, min(int(request.rel_url.query.get("a", 0) or 0), 15))
         start = max(0, min(int(float(request.rel_url.query.get("t", 0) or 0)), 86400))
-    except ValueError:
+    except (ValueError, OverflowError):
         raise web.HTTPBadRequest(text="Bad request")
     fid = await _checked_file(id, secure_hash)
     src = _local_source(id, fid, secure_hash)
@@ -278,10 +276,6 @@ async def aac_handler(request: web.Request):
 async def stream_handler(request: web.Request):
     id, secure_hash = _split_path(request)
     try:
-        _rng = request.headers.get('Range', '')
-        if not _rng or _rng.startswith('bytes=0-'):
-            _ip = request.headers.get('CF-Connecting-IP') or request.headers.get('X-Forwarded-For', '').split(',')[0].strip() or request.remote
-            log_api_media_event('Download', request.match_info.get('path', ''), str(id), ip=_ip, source='Direct Download')
         return await media_streamer(request, id, secure_hash)
     except InvalidHash as e:
         raise web.HTTPForbidden(text=e.message)
@@ -375,10 +369,14 @@ async def media_streamer(request: web.Request, id: int, secure_hash: str):
     if request.method == "HEAD":
         return web.Response(status=206 if range_header else 200, headers=headers)
 
+    if from_bytes == 0:
+        ip = request.headers.get('CF-Connecting-IP') or request.headers.get('X-Forwarded-For', '').split(',')[0].strip() or request.remote
+        log_api_media_event('Download', file_name, str(id), ip=ip, source='Direct Download')
     resp = web.StreamResponse(status=206 if range_header else 200, headers=headers)
     await resp.prepare(request)
+    chunks = tg_connect.yield_range(file_id, index, from_bytes, until_bytes, msg_id=id)
     try:
-        async for chunk in tg_connect.yield_range(file_id, index, from_bytes, until_bytes, msg_id=id):
+        async for chunk in chunks:
             if chunk:
                 await resp.write(chunk)
         await resp.write_eof()
@@ -386,6 +384,9 @@ async def media_streamer(request: web.Request, id: int, secure_hash: str):
         pass
     except Exception as e:
         logging.warning("Stream/download interrupted for msg %s: %s", id, e)
+        resp.force_close()
+    finally:
+        await chunks.aclose()
     return resp
 
 

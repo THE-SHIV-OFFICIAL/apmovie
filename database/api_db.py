@@ -63,7 +63,8 @@ class ApiDB:
         self._client = motor.motor_asyncio.AsyncIOMotorClient(
             uri,
             maxPoolSize=50,
-            minPoolSize=5,
+            minPoolSize=0,
+            maxIdleTimeMS=90000,
             serverSelectionTimeoutMS=5000,
             connectTimeoutMS=5000,
             socketTimeoutMS=10000,
@@ -75,10 +76,12 @@ class ApiDB:
         self.orders = self.db['api_orders']
         self.usage = self.db['api_usage']        # one doc per key per day: counters per endpoint / hour / movie / search word
         self._key_cache = TTLCache(max(API_KEY_CACHE_TTL, 120), 4096)      # key hash -> key doc (valid keys only)
-        self._search_cache = TTLCache(max(API_SEARCH_CACHE_TTL, 120), 512)  # query -> (items, total)
-        self._movie_cache = TTLCache(300, 2048)   # movie _id -> doc (hot path <1ms)
-        self._count_cache = TTLCache(120, 512)    # filter key -> total count
+        self._search_cache = TTLCache(API_SEARCH_CACHE_TTL, 128)  # query -> (items, total)
+        self._movie_cache = TTLCache(120, 512)   # movie _id -> doc (hot path <1ms)
+        self._count_cache = TTLCache(API_SEARCH_CACHE_TTL, 256)    # filter key -> total count
         # Write-behind buffers: flushed every 5s in bulk so API requests never wait on MongoDB writes
+        self._generation = 0
+        self._search_tasks = {}
         self._hit_buf = {}    # (key_id, today) -> count delta
         self._usage_buf = {}  # (key_id, day) -> {field: inc}
 
@@ -195,7 +198,7 @@ class ApiDB:
                 if doc.get('unique_id') and not dupe.get('unique_id'):
                     fix['unique_id'] = doc['unique_id']
                 await self.movies.update_one({'_id': dupe['_id']}, {'$set': fix})
-                self._search_cache.clear()
+                self._invalidate_catalog()
             return dupe['_id'], 'duplicate'
         try:
             await self.movies.update_one(
@@ -204,7 +207,7 @@ class ApiDB:
             if 'E11000' in str(e):
                 return mid, 'duplicate'
             raise
-        self._search_cache.clear()
+        self._invalidate_catalog()
         return mid, ('updated' if same else 'new')
 
     @staticmethod
@@ -262,14 +265,13 @@ class ApiDB:
         if unset:
             upd['$unset'] = unset
         await self.movies.update_one({'_id': cur['_id']}, upd)
-        self._search_cache.clear()
+        self._invalidate_catalog()
         return await self.movies.find_one({'_id': cur['_id']})
 
     async def delete_movie_by_id(self, mid):
-        self._search_cache.clear()
-        self._count_cache.clear()
-        self._movie_cache.pop(mid)
-        return (await self.movies.delete_one({'_id': mid})).deleted_count
+        deleted = (await self.movies.delete_one({'_id': mid})).deleted_count
+        self._invalidate_catalog()
+        return deleted
 
     async def upsert_from_file(self, file, unique_id=None, enrich=True):
         """`file` = umongo Media document right after commit()."""
@@ -316,7 +318,7 @@ class ApiDB:
             n += 1
         n += await self.categorize_pending(batch)
         if n:
-            self._search_cache.clear()
+            self._invalidate_catalog()
         return n
 
     async def categorize_pending(self, batch=40):
@@ -411,7 +413,7 @@ class ApiDB:
                     await self.movies.update_one({'_id': d['_id']}, {'$set': fix})
                 except Exception:
                     await self.movies.update_one({'_id': d['_id']}, {'$set': {'parse_ver': PARSE_VER}})
-        self._search_cache.clear()
+        self._invalidate_catalog()
         return len(docs)
 
     async def legacy_count(self):
@@ -441,19 +443,25 @@ class ApiDB:
                 docs.sort(key=lambda d: (not d.get('tmdb_id'), d.get('added_at') or utcnow()))
                 drop = [d['_id'] for d in docs[1:]]
                 removed += (await self.movies.delete_many({'_id': {'$in': drop}})).deleted_count
-        self._search_cache.clear()
+        self._invalidate_catalog()
         return removed
 
     async def delete_movie(self, file_id):
+        deleted = (await self.movies.delete_one({'file_id': file_id})).deleted_count
+        self._invalidate_catalog()
+        return deleted
+
+    def _invalidate_catalog(self):
+        self._generation += 1
         self._search_cache.clear()
-        self._count_cache.clear()
         self._movie_cache.clear()
-        return (await self.movies.delete_one({'file_id': file_id})).deleted_count
+        self._count_cache.clear()
 
     async def get_movie(self, mid):
         mid = str(mid or '').strip()
         if not mid:
             return None
+        generation = self._generation
         cached = self._movie_cache.get(mid)
         if cached is not None:
             return cached
@@ -462,7 +470,7 @@ class ApiDB:
             doc = await self.movies.find_one({'_id': mid.lower()})
         if not doc and mid.upper() != mid:
             doc = await self.movies.find_one({'_id': mid.upper()})
-        if doc is not None:
+        if doc is not None and generation == self._generation:
             self._movie_cache.set(mid, doc)
         return doc
 
@@ -471,6 +479,24 @@ class ApiDB:
         hit = self._search_cache.get(ck)
         if hit:
             return hit
+        # Share only the catalog lookup. Authentication and quotas remain per request.
+        key = (self._generation, ck)
+        task = self._search_tasks.get(key)
+        if task is None:
+            task = asyncio.create_task(self._load_page(key))
+            self._search_tasks[key] = task
+
+            def done(completed):
+                self._search_tasks.pop(key, None)
+                if not completed.cancelled():
+                    completed.exception()  # all waiters may have disconnected
+
+            task.add_done_callback(done)
+        return await asyncio.shield(task)
+
+    async def _load_page(self, key):
+        generation, ck = key
+        q, year, quality, language, page, limit, category = ck
         flt = {}
         if q:
             tokens = [t for t in re.findall(r'[^\W_]+', q.casefold()) if t]
@@ -488,7 +514,12 @@ class ApiDB:
 
         cnt_key = (q or '').casefold().strip(), year, (quality or '').lower(), (language or '').lower(), category
         cached_total = self._count_cache.get(cnt_key)
-        list_proj = {'file_id': 0, 'overview': 0, 'file_name': 0, 'mime_type': 0}
+        list_proj = dict.fromkeys((
+            'name', 'title', 'is_series', 'category', 'season', 'episode', 'episode_end',
+            'combined', 'all_episodes', 'episodes', 'episode_tag', 'episode_label', 'year',
+            'quality', 'languages', 'file_size', 'file_type', 'tmdb_id', 'poster', 'backdrop',
+            'rating', 'source', 'added_at',
+        ), 1)
 
         # Latest se Oldest (2026 -> 2025 -> ... -> old), phir newly added pehle
         cur = (
@@ -503,20 +534,25 @@ class ApiDB:
         else:
             count_coro = self.movies.estimated_document_count() if not flt else self.movies.count_documents(flt)
             items, total = await asyncio.gather(cur.to_list(length=limit), count_coro)
-            self._count_cache.set(cnt_key, total)
+            if generation == self._generation:
+                self._count_cache.set(cnt_key, total)
         result = (items, total)
-        self._search_cache.set(ck, result)
+        if generation == self._generation:
+            self._search_cache.set(ck, result)
         return result
 
     async def clear_stream(self, msg_id):
         """The stored stream copy (LOG_CHANNEL message) is gone: forget the link so the next request makes a new one."""
         res = await self.movies.update_many({'stream_msg_id': int(msg_id)}, {'$set': {
             'stream_msg_id': None, 'stream_hash': None, 'stream_name': None}})
+        self._generation += 1
+        self._movie_cache.clear()
         return res.modified_count
 
     async def set_stream(self, mid, msg_id, secure_hash, name):
         await self.movies.update_one({'_id': mid}, {'$set': {
             'stream_msg_id': msg_id, 'stream_hash': secure_hash, 'stream_name': name}})
+        self._generation += 1
         self._movie_cache.pop(mid)
 
     async def sync_movies(self, *media_models, progress=None):
@@ -623,7 +659,7 @@ class ApiDB:
                     if progress:
                         await progress(stats['scanned'])
         await flush()
-        self._search_cache.clear()
+        self._invalidate_catalog()
 
         removed = 0
         if seen:   # an empty scan (e.g. DB unreachable / wrong URI) must never wipe the API database

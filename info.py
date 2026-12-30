@@ -322,8 +322,8 @@ AAC_BITRATE = environ.get('AAC_BITRATE', '192k')
 AAC_IDLE_TIMEOUT = int(environ.get('AAC_IDLE_TIMEOUT', '180') or 180)   # a paused / gone viewer frees the sound-fix slot after N seconds
 AAC_WAIT_SLOT = int(environ.get('AAC_WAIT_SLOT', '15') or 15)          # wait this long for a free sound-fix slot before answering 'busy'
 # Stream speed / stability
-STREAM_PREFETCH = int(environ.get('STREAM_PREFETCH', '5') or 5)        # pieces fetched ahead per viewer (1 = old behaviour)
-STREAM_MAX_REQUESTS = int(environ.get('STREAM_MAX_REQUESTS', '24') or 24)   # parallel Telegram requests per bot client (all viewers together)
+STREAM_PREFETCH = int(environ.get('STREAM_PREFETCH', '2') or 2)        # pieces fetched ahead per viewer (1 = old behaviour)
+STREAM_MAX_REQUESTS = int(environ.get('STREAM_MAX_REQUESTS', '12') or 12)   # parallel Telegram requests per bot client (all viewers together)
 STREAM_RETRIES = int(environ.get('STREAM_RETRIES', '5') or 5)          # retries for one piece before the stream gives up
 STREAM_MAX_FLOOD_WAIT = int(environ.get('STREAM_MAX_FLOOD_WAIT', '15') or 15)   # longest Telegram flood wait (s) a stream sits out
 
