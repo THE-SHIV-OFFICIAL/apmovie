@@ -309,22 +309,50 @@ async def media_streamer(request: web.Request, id: int, secure_hash: str):
     active_keys = [k for k in work_loads if k in multi_clients and multi_clients[k] is not None]
     if not active_keys:
         return web.Response(status=503, text="Streaming client unavailable")
-    index = min(active_keys, key=lambda k: work_loads.get(k, 0))
-    faster_client = multi_clients[index]
-
+    # Prefer the primary API bot when a cached message is first created.
+    # Additional streaming bots can be temporarily unable to see LOG_CHANNEL.
+    # A single worker's missing message must not invalidate the shared link.
+    ordered = sorted(active_keys, key=lambda k: work_loads.get(k, 0))
+    primary_key = next((k for k in ordered if multi_clients[k] is FtmbotzxBot), None)
+    if primary_key is not None and primary_key not in ordered[:2]:
+        ordered = ordered[:2] + [primary_key]
+    else:
+        ordered = ordered[:3]
+    primary_missing = False
+    invalid_hash = False
+    file_id = None
+    for index in ordered:
+        faster_client = multi_clients[index]
+        if not getattr(faster_client, "is_connected", False):
+            continue
+        if faster_client in class_cache:
+            tg_connect = class_cache[faster_client]
+        else:
+            tg_connect = ByteStreamer(faster_client)
+            class_cache[faster_client] = tg_connect
+        try:
+            candidate = await asyncio.wait_for(tg_connect.get_file_properties(id), timeout=8)
+        except FIleNotFound:
+            if faster_client is FtmbotzxBot:
+                primary_missing = True
+            continue
+        except Exception as exc:
+            logging.warning("Stream worker %s unavailable for %s: %s", index, id, type(exc).__name__)
+            continue
+        if candidate.unique_id[:6] != secure_hash:
+            invalid_hash = True
+            continue
+        file_id = candidate
+        break
+    if file_id is None:
+        if invalid_hash:
+            raise InvalidHash
+        if primary_missing:
+            raise FIleNotFound
+        return web.Response(status=503, text="Streaming temporarily unavailable",
+                            headers={"Retry-After": "3"})
     if MULTI_CLIENT:
         logging.info(f"Client {index} is now serving {request.remote}")
-
-    if faster_client in class_cache:
-        tg_connect = class_cache[faster_client]
-    else:
-        tg_connect = ByteStreamer(faster_client)
-        class_cache[faster_client] = tg_connect
-    file_id = await tg_connect.get_file_properties(id)
-
-    if file_id.unique_id[:6] != secure_hash:
-        logging.debug(f"Invalid hash for message with ID {id}")
-        raise InvalidHash
 
     file_size = file_id.file_size
     wanted = parse_range(range_header, file_size)
