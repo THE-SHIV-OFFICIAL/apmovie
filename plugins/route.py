@@ -1,5 +1,6 @@
 from aiohttp import web
 import re
+import hashlib
 import logging
 import secrets
 import time
@@ -355,12 +356,20 @@ async def media_streamer(request: web.Request, id: int, secure_hash: str):
         logging.info(f"Client {index} is now serving {request.remote}")
 
     file_size = file_id.file_size
+    # A stable entity tag is necessary for Android DownloadManager resume.
+    etag = '"' + hashlib.sha256(f"{file_id.unique_id}:{file_size}".encode()).hexdigest() + '"'
+    if_match = request.headers.get("If-Match", "")
+    if if_match and if_match != "*" and etag not in [v.strip() for v in if_match.split(",")]:
+        return web.Response(status=412, headers={"ETag": etag})
+    if_range = request.headers.get("If-Range", "")
+    if if_range and if_range != etag:
+        range_header = ""
     wanted = parse_range(range_header, file_size)
     if wanted is None:
         return web.Response(
             status=416,
             body="416: Range not satisfiable",
-            headers={"Content-Range": f"bytes */{file_size}"},
+            headers={"Content-Range": f"bytes */{file_size}", "Accept-Ranges": "bytes", "ETag": etag},
         )
     from_bytes, until_bytes = wanted
     req_length = until_bytes - from_bytes + 1
@@ -387,8 +396,9 @@ async def media_streamer(request: web.Request, id: int, secure_hash: str):
         "Content-Length": str(req_length),
         "Content-Disposition": _disposition(file_name, as_attachment=as_dl),
         "Accept-Ranges": "bytes",
+        "ETag": etag,
         "Access-Control-Allow-Origin": "*",
-        "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
+        "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges, ETag",
         # the link carries the file's own hash, so the bytes behind it never change: let browsers keep them
         "Cache-Control": "public, max-age=86400",
     }
@@ -403,16 +413,27 @@ async def media_streamer(request: web.Request, id: int, secure_hash: str):
     resp = web.StreamResponse(status=206 if range_header else 200, headers=headers)
     await resp.prepare(request)
     chunks = tg_connect.yield_range(file_id, index, from_bytes, until_bytes, msg_id=id)
+    delivered = 0
     try:
         async for chunk in chunks:
             if chunk:
+                if delivered + len(chunk) > req_length:
+                    raise IOError("Unexpected oversized Telegram chunk")
                 await resp.write(chunk)
+                delivered += len(chunk)
+        if delivered != req_length:
+            raise IOError("Incomplete media transfer")
         await resp.write_eof()
-    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
-        pass
-    except Exception as e:
-        logging.warning("Stream/download interrupted for msg %s: %s", id, e)
+    except asyncio.CancelledError:
+        raise
+    except (ConnectionResetError, BrokenPipeError):
         resp.force_close()
+    except Exception as e:
+        logging.warning("Stream interrupted: message %s, %s/%s bytes, %s", id, delivered, req_length, type(e).__name__)
+        resp.force_close()
+        # Content-Length must never describe an incomplete successful response.
+        if request.transport is not None:
+            request.transport.close()
     finally:
         await chunks.aclose()
     return resp
@@ -422,3 +443,4 @@ async def web_server():
     app = web.Application(client_max_size=30000000)
     app.add_routes(routes)
     return app
+

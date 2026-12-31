@@ -32,6 +32,7 @@ class ByteStreamer:
         """
         self.client = client
         self._session_lock = asyncio.Lock()                                  # one media session per DC, never two at once
+        self._flood_until = 0.0
         self._request_slots = asyncio.Semaphore(max(1, STREAM_MAX_REQUESTS))  # keeps Telegram from flood-limiting the bot
 
     async def get_file_properties(self, id: int) -> FileId:
@@ -158,17 +159,27 @@ class ByteStreamer:
         last_error = None
         for attempt in range(STREAM_RETRIES):
             try:
+                remaining = self._flood_until - asyncio.get_running_loop().time()
+                if remaining > 0:
+                    if remaining > STREAM_MAX_FLOOD_WAIT:
+                        raise TimeoutError("Telegram stream temporarily paused")
+                    await asyncio.sleep(remaining)
                 async with self._request_slots:
+                    remaining = self._flood_until - asyncio.get_running_loop().time()
+                    if remaining > 0:
+                        if remaining > STREAM_MAX_FLOOD_WAIT:
+                            raise TimeoutError("Telegram stream temporarily paused")
+                        await asyncio.sleep(remaining)
                     r = await media_session.send(
                         raw.functions.upload.GetFile(location=state["location"], offset=offset, limit=limit),
                     )
-                if isinstance(r, raw.types.upload.File):
+                if isinstance(r, raw.types.upload.File) and r.bytes:
                     return r.bytes
-                logging.warning("Unexpected GetFile answer for offset %s: %s", offset, type(r).__name__)
-                return b""
+                raise IOError("Telegram returned an empty or unexpected piece")
             except FloodWait as e:
                 last_error = e
                 wait = int(getattr(e, "value", 0) or 0)
+                self._flood_until = max(self._flood_until, asyncio.get_running_loop().time() + wait + 1)
                 if wait > STREAM_MAX_FLOOD_WAIT:
                     raise
                 await asyncio.sleep(wait + 1)
@@ -215,13 +226,15 @@ class ByteStreamer:
                 offset, limit, task = pending.popleft()
                 chunk = await task
                 if not chunk:
-                    break
+                    raise IOError("Empty Telegram media piece")
                 low = max(from_bytes - offset, 0)
                 high = min(until_bytes - offset + 1, len(chunk))
                 if high > low:
                     yield chunk[low:high]
                 served += 1
-                if len(chunk) < limit:                         # end of the file
+                if len(chunk) < limit:
+                    if offset + len(chunk) <= until_bytes:
+                        raise IOError("Unexpected end of Telegram media")
                     break
         except Exception as e:
             logging.warning("Stream stopped early (message %s): %r", msg_id, e)
@@ -232,3 +245,4 @@ class ByteStreamer:
             work_loads[index] -= 1
             if pending:
                 await asyncio.gather(*(t for _, _, t in pending), return_exceptions=True)
+

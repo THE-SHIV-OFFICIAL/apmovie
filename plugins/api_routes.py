@@ -16,6 +16,8 @@ from datetime import datetime, timedelta
 from urllib.parse import quote_plus
 
 from aiohttp import web
+from pyrogram.errors import FloodWait
+from server.exceptions import FIleNotFound
 
 from database.api_db import api_db, utcnow
 from info import (API_PLANS, API_PUBLIC_URL, LOG_CHANNEL, API_ALLOW_QUERY_KEY, API_ALLOWED_ORIGINS,
@@ -27,7 +29,9 @@ logger = logging.getLogger(__name__)
 api_routes = web.RouteTableDef()
 
 _SITE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'template', 'api_site.html')
-_stream_locks = {}
+_stream_tasks = {}
+_copy_lock = asyncio.Lock()
+_copy_blocked_until = 0.0
 _MID_RE = re.compile(r'^[0-9a-fA-F]{8,32}$')
 
 
@@ -434,31 +438,94 @@ async def api_movie(request, doc, headers, used):
     return _json({'success': True, 'movie': _movie_json(m, full=True)}, headers=headers)
 
 
-async def _ensure_stream_message(movie, refresh=False):
-    """Cache the movie in LOG_CHANNEL once and return its stream hash / message id (reused afterwards)."""
-    from ftmbotzx_botz import FtmbotzxBot
-    from util.file_properties import get_hash, get_name
-    mid = movie['_id']
-    if movie.get('stream_msg_id') and not refresh:
+class StreamBusy(Exception):
+    def __init__(self, retry_after):
+        self.retry_after = max(1, int(retry_after) + 1)
+
+
+def _saved_stream(movie):
+    if movie and movie.get('stream_msg_id') and movie.get('stream_hash') and movie.get('stream_name'):
         return movie['stream_msg_id'], movie['stream_hash'], movie['stream_name']
-    lock = _stream_locks.setdefault(mid, asyncio.Lock())
-    try:
-        async with lock:
-            fresh = await api_db.get_movie(mid)
-            if fresh and fresh.get('stream_msg_id') and not refresh:
-                return fresh['stream_msg_id'], fresh['stream_hash'], fresh['stream_name']
-            msg = await asyncio.wait_for(FtmbotzxBot.send_cached_media(chat_id=LOG_CHANNEL, file_id=movie['file_id']), timeout=25)
-            name, secure_hash = get_name(msg) or movie.get('file_name') or 'movie', get_hash(msg)
+    return None
+
+
+async def _copy_stream_message(movie):
+    """One new Telegram copy at a time; never evade a FloodWait."""
+    global _copy_blocked_until
+    from ftmbotzx_botz import FtmbotzxBot
+    from util.file_properties import get_hash, get_name, cache_file_id_from_message
+    mid = movie['_id']
+    fresh = await api_db.get_movie(mid)
+    saved = _saved_stream(fresh)
+    if saved:
+        return saved
+    if _copy_lock.locked():
+        raise StreamBusy(2)
+    async with _copy_lock:
+        remaining = _copy_blocked_until - time.monotonic()
+        if remaining > 0:
+            raise StreamBusy(remaining)
+        try:
+            msg = await asyncio.wait_for(FtmbotzxBot.send_cached_media(
+                chat_id=LOG_CHANNEL, file_id=movie['file_id']), timeout=12)
+        except FloodWait as e:
+            wait = max(1, int(e.value))
+            _copy_blocked_until = time.monotonic() + wait
+            logger.warning('Telegram stream link creation paused for %s seconds', wait)
+            raise StreamBusy(wait) from None
+        except asyncio.TimeoutError:
+            _copy_blocked_until = time.monotonic() + 10
+            raise StreamBusy(10) from None
+        _copy_blocked_until = time.monotonic() + 2
+        name, secure_hash = get_name(msg) or movie.get('file_name') or 'movie', get_hash(msg)
+        if not secure_hash:
+            raise RuntimeError('Telegram returned no media')
+        try:
+            await cache_file_id_from_message(FtmbotzxBot, int(LOG_CHANNEL), msg)
+        except Exception:
+            pass
+        await api_db.set_stream(mid, msg.id, secure_hash, name)
+        return msg.id, secure_hash, name
+
+
+async def _ensure_stream_message(movie, refresh=False):
+    """Reuse valid links. Concurrent requests share one creation task."""
+    from ftmbotzx_botz import FtmbotzxBot
+    from util.file_properties import get_file_ids
+    mid = movie['_id']
+    saved = _saved_stream(movie)
+    if saved and not refresh:
+        return saved
+    if refresh:
+        fresh = await api_db.get_movie(mid)
+        saved = _saved_stream(fresh)
+        if saved:
             try:
-                from util.file_properties import cache_file_id_from_message
-                await cache_file_id_from_message(FtmbotzxBot, int(LOG_CHANNEL), msg)
-            except Exception:
+                fid = await asyncio.wait_for(get_file_ids(FtmbotzxBot, int(LOG_CHANNEL), saved[0]), timeout=8)
+                if fid and fid.unique_id[:6] == saved[1]:
+                    return saved
+            except FIleNotFound:
                 pass
-            await api_db.set_stream(mid, msg.id, secure_hash, name)
-            return msg.id, secure_hash, name
-    finally:
-        if not lock.locked():                 # the lock table used to grow by one entry per movie, forever
-            _stream_locks.pop(mid, None)
+            except FloodWait as e:
+                raise StreamBusy(e.value) from None
+            except asyncio.TimeoutError:
+                raise StreamBusy(5) from None
+            # Clear only the verified stale message, not the movie itself.
+            await api_db.clear_stream(saved[0])
+    task = _stream_tasks.get(mid)
+    if task is None:
+        if len(_stream_tasks) >= 32:
+            raise StreamBusy(3)
+        task = asyncio.create_task(_copy_stream_message(movie))
+        _stream_tasks[mid] = task
+        def done(t):
+            if _stream_tasks.get(mid) is t:
+                _stream_tasks.pop(mid, None)
+            if not t.cancelled():
+                t.exception()
+        task.add_done_callback(done)
+    # One disconnected HTTP client must not cancel the shared operation.
+    return await asyncio.shield(task)
 
 
 @api_routes.get('/api/v1/stream/{id}')
@@ -469,6 +536,8 @@ async def api_stream(request, doc, headers, used):
         return _error(404, 'movie_not_found', 'No movie found with this id.', headers)
     try:
         msg_id, secure_hash, name = await _ensure_stream_message(m, refresh=request.query.get('refresh') == '1')
+    except StreamBusy as e:
+        return _error(503, 'stream_busy', 'Telegram is temporarily busy. Please retry after the indicated wait.', {**headers, 'Retry-After': str(e.retry_after)})
     except Exception as e:
         logger.exception('stream link failed for %s', m['_id'])
         if 'FILE_REFERENCE' in str(e) or 'MEDIA_EMPTY' in str(e) or 'FILE_ID_INVALID' in str(e):
@@ -484,6 +553,7 @@ async def api_stream(request, doc, headers, used):
     return _json({'success': True, 'id': str(m['_id']), 'name': m.get('name'), 'season': m.get('season'), 'episode': m.get('episode'),
                   'episode_tag': m.get('episode_tag'), 'year': m.get('year'),
                   'mime_type': m.get('mime_type'),
+                  'size': m.get('file_size', 0), 'size_text': human_size(m.get('file_size', 0)), 'file_name': name,
                   'poster': m.get('poster'), 'backdrop': m.get('backdrop'), 'rating': m.get('rating'),
                   'tmdb_id': m.get('tmdb_id'),
                   'category': m.get('category'),
@@ -532,6 +602,10 @@ async def _gateway(request, kind):
         return _page(404, 'Not found', 'This movie is not available (yet). Please try again later.')
     try:
         msg_id, secure_hash, name = await _ensure_stream_message(m)
+    except StreamBusy as e:
+        response = _page(503, 'Temporarily busy', f'Try again in {e.retry_after} seconds.')
+        response.headers['Retry-After'] = str(e.retry_after)
+        return response
     except Exception as e:
         logger.exception('gateway link failed for %s', m['_id'])
         if 'FILE_REFERENCE' in str(e) or 'MEDIA_EMPTY' in str(e) or 'FILE_ID_INVALID' in str(e):
@@ -561,3 +635,4 @@ async def gateway_download(request):
 @api_routes.get('/api/{tail:.*}')
 async def api_not_found(request):
     return _error(404, 'not_found', 'Unknown endpoint. Docs: ' + API_PUBLIC_URL + 'site')
+

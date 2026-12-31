@@ -12,6 +12,9 @@ _BOT_TOKEN = (os.environ.get("API_LOGGER_BOT_TOKEN", "").strip() or BOT_TOKEN or
 _session = None
 _recent = {}          # (action, item_id, ip) -> timestamp
 _DEDUPE_SEC = 60.0
+_queue = None
+_worker = None
+_MIN_SEND_INTERVAL = 3.2
 
 
 async def _get_session():
@@ -48,10 +51,33 @@ async def _send(text: str):
         sess = await _get_session()
         async with sess.post(url, json=payload) as resp:
             if resp.status >= 400:
-                body = await resp.text()
-                logger.warning("API logger Telegram HTTP %s: %s", resp.status, body[:200])
+                if resp.status == 429:
+                    try:
+                        body = await resp.json(content_type=None)
+                        wait = max(1, int(body.get("parameters", {}).get("retry_after", 30)))
+                    except Exception:
+                        wait = 30
+                    logger.warning("API logger rate limited; pausing for %s seconds", wait)
+                    return wait
+                logger.warning("API logger Telegram HTTP %s", resp.status)
     except Exception as e:
-        logger.debug("API logger send skipped: %s", e)
+        logger.debug("API logger send skipped: %s", type(e).__name__)
+
+
+async def _drain():
+    while True:
+        text = await _queue.get()
+        try:
+            wait = await _send(text)
+            if wait:
+                await asyncio.sleep(wait + 1)
+                # The rate-limited message was not accepted; retry once.
+                wait = await _send(text)
+                if wait:
+                    await asyncio.sleep(wait + 1)
+            await asyncio.sleep(_MIN_SEND_INTERVAL)
+        finally:
+            _queue.task_done()
 
 
 def log_api_media_event(action: str, title: str, item_id: str, ip: str = "-",
@@ -78,12 +104,27 @@ def log_api_media_event(action: str, title: str, item_id: str, ip: str = "-",
         lines.append(f"<b>Info:</b> {html.escape(str(extra))}")
     text = "\n".join(lines)
     try:
+        global _queue, _worker
         loop = asyncio.get_running_loop()
-        loop.create_task(_send(text))
+        if _queue is None:
+            _queue = asyncio.Queue(maxsize=100)
+        if _worker is None or _worker.done():
+            _worker = loop.create_task(_drain())
+        if not _queue.full():
+            _queue.put_nowait(text)
+        else:
+            logger.debug('API logger queue full; skipping notification')
     except RuntimeError:
         pass
 
 
 async def close_session():
+    global _queue, _worker
+    if _worker is not None:
+        _worker.cancel()
+        await asyncio.gather(_worker, return_exceptions=True)
+        _worker = None
+        _queue = None
     if _session and not _session.closed:
         await _session.close()
+

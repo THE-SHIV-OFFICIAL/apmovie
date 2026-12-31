@@ -17,7 +17,7 @@ FtmbotzxBot = Client(
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=API_CLIENT_TOKEN,
-    sleep_threshold=SLEEP_THRESHOLD,
+    sleep_threshold=min(SLEEP_THRESHOLD, 5),
     workers=20,
     no_updates=True,
     in_memory=True,
@@ -25,3 +25,4 @@ FtmbotzxBot = Client(
 
 # Backward compatibility
 ftmbotzxBot = FtmbotzxBot
+
