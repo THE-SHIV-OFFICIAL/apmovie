@@ -103,11 +103,14 @@ def parse_movie(file_name, caption=None):
 
 
 def human_size(num) -> str:
+    # SI units: 1 GB = 1,000,000,000 bytes, identical to the app.
+    # Keep the separate numeric size field in raw bytes.
     num = float(num or 0)
-    for unit in ('B', 'KB', 'MB', 'GB'):
-        if num < 1024 or unit == 'GB':
-            return f'{num:.2f} {unit}' if unit != 'B' else f'{int(num)} B'
-        num /= 1024
+    for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if num < 1000 or unit == 'TB':
+            digits = 0 if unit == 'B' else 1 if unit in ('KB', 'MB') else 2
+            return f'{num:.{digits}f} {unit}'
+        num /= 1000
 
 
 def name_tokens(name):
