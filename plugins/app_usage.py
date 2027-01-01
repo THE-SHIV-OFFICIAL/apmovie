@@ -60,7 +60,11 @@ async def ingest(request):
 
 @routes.get("/internal/moviebox/report")
 async def report(request):
-    authorize(request, "MB_STATS_READ")
+    # Independent, read-only credentials for the bot and website server.
+    try:
+        authorize(request, "MB_STATS_READ")
+    except web.HTTPUnauthorized:
+        authorize(request, "MB_STATS_WEB_READ")
     today = datetime.now(IST).date()
     days = int(request.query.get("days","1")) if request.query.get("days") in ("7","30") else 1
     now = datetime.now(timezone.utc)
